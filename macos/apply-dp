@@ -1,0 +1,155 @@
+#!/usr/bin/python -EsS
+"""Apply one absolute DisplayPort command locally on the iMac."""
+from __future__ import print_function
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+NATIVE = '/Library/PrivilegedHelperTools/imac27-control/tdm-backlight'
+
+
+def read_result(argv):
+    return json.loads(subprocess.check_output(argv))
+
+
+class NativeClient(object):
+    def __init__(self):
+        self.proc = None
+        self.binary = None
+        self.supports_stream = False
+
+    def close(self):
+        if self.proc is not None:
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+            self.proc.wait()
+            self.proc = None
+
+    def operate(self, action, value=None):
+        st = os.stat(NATIVE)
+        identity = (st.st_ino, st.st_size, st.st_mtime)
+        if identity != self.binary:
+            self.close()
+            with open(os.devnull,'w') as discard:
+                proc = subprocess.Popen(['/usr/bin/sudo','-n',NATIVE,'capabilities'],
+                                        stdout=subprocess.PIPE,stderr=discard)
+                out = proc.communicate()[0]
+            self.supports_stream = proc.returncode == 0 and json.loads(out).get('version') == 2
+            self.binary = identity
+        if not self.supports_stream:
+            return read_result(['/usr/bin/sudo','-n',NATIVE,action] + ([value] if value else []))
+        if self.proc is None or self.proc.poll() is not None:
+            self.close()
+            self.proc = subprocess.Popen(['/usr/bin/sudo','-n',NATIVE,'serve'],
+                                         stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=0)
+        self.proc.stdin.write((value or action) + chr(10))
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            self.close()
+            raise ValueError('native panel worker exited')
+        response = json.loads(line)
+        if 'error' in response:
+            raise ValueError(response['error'])
+        return response['result']
+
+
+native_client = NativeClient()
+
+
+def apply(value, decoded):
+    started = time.time()
+    power = {'101':'off', '102':'on'}.get(value)
+    percent = value
+    if power:
+        result = native_client.operate('blank' if power == 'off' else 'wake')
+        if (result['after']['MVBO'] == '0000') != (power == 'off'):
+            raise ValueError('unexpected panel power readback')
+        backend = 'tdm-smc'
+    else:
+        backend = 'tdm-smc'
+        result = native_client.operate('set', percent)
+        if result['after']['percent'] != int(percent):
+            raise ValueError('SMC result differs from requested brightness')
+    record = dict(backend=backend, percent=result["after"]["percent"] if power else int(percent), readback=result,
+                  command=power or "brightness", decoded_epoch=decoded, started_epoch=started,
+                  received_epoch=time.time())
+    fd, path = tempfile.mkstemp(dir=HERE, prefix='.applied-')
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(record, stream, sort_keys=True)
+            stream.write('\n')
+        os.rename(path, os.path.join(HERE, 'last-applied.json'))
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def parse(line):
+    parts = line.split()
+    if len(parts) not in (1, 2) or not re.match(r'^(?:[1-9][0-9]?|10[0-2])\Z', parts[0]):
+        raise ValueError('expected brightness 1..100 or panel command')
+    return parts[0], float(parts[1]) if len(parts)==2 else time.time()
+
+
+def stream():
+    cv = threading.Condition()
+    pending = [None]
+    closed = [False]
+
+    def read_commands():
+        try:
+            for line in iter(sys.stdin.readline, ''):
+                try:
+                    cmd = parse(line)
+                except ValueError as error:
+                    print('apply-dp: ' + str(error), file=sys.stderr)
+                    continue
+                with cv:
+                    pending[0] = cmd
+                    cv.notify()
+        finally:
+            with cv:
+                closed[0] = True
+                cv.notify()
+
+    reader = threading.Thread(target=read_commands)
+    reader.daemon = True
+    reader.start()
+    while True:
+        with cv:
+            while pending[0] is None and not closed[0]:
+                cv.wait()
+            if pending[0] is None:
+                return
+            cmd, pending[0] = pending[0], None
+        try:
+            apply(*cmd)
+        except (ValueError, KeyError, OSError, subprocess.CalledProcessError, IOError) as error:
+            print('apply-dp: ' + str(error), file=sys.stderr)
+
+
+def main():
+    if sys.argv[1:] == ['--stream']:
+        return stream()
+    if len(sys.argv) != 2:
+        raise ValueError('expected a single command')
+    apply(*parse(sys.argv[1]))
+
+
+if __name__ == '__main__':
+    try:
+        try:
+            main()
+        finally:
+            native_client.close()
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError, IOError) as error:
+        print('apply-dp: ' + str(error), file=sys.stderr)
+        sys.exit(1)

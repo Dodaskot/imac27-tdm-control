@@ -1,0 +1,15 @@
+[Unit]
+Description=Wake the iMac backlight on local seat activity
+After=imac-dp-carrier.service
+
+[Service]
+ExecStart=%h/.local/lib/imac27-control/wake-on-input
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

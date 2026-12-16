@@ -1,0 +1,301 @@
+#!/usr/bin/python3
+"""Keep the paired iMac DP link ready and coalesce absolute brightness commands."""
+import ctypes
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+
+import fast_wire
+from dp_wire import key_bytes
+from imac_sink import target, atomic
+from panel import ports
+
+# Not XDG_RUNTIME_DIR: some compositors give their clients a private one.
+runtime = Path(os.environ.get('IMAC27_RUNTIME') or '/run/user/%d/imac27-fast' % os.getuid())
+state = Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')/'imac27-control'
+seat = ctypes.CDLL('libsystemd.so.0').sd_uid_is_on_seat
+seat.argtypes = (ctypes.c_uint,ctypes.c_int,ctypes.c_char_p)
+seat.restype = ctypes.c_int
+silence = bytes(1920)
+
+def panel_is_on():
+    if seat(os.getuid(), 1, b'seat0') <= 0:
+        return False
+    for port, _ in ports():
+        try:
+            if (port/'enabled').read_text().strip()=='enabled' and (port/'dpms').read_text().strip()=='On':
+                return True
+        except OSError:
+            continue
+    return False
+
+def last_percent():
+    try:
+        value=json.loads((state/'dp-sent.json').read_text()).get('percent')
+    except (OSError,ValueError,AttributeError):
+        return None
+    return value if type(value) is int and 1<=value<=100 else None
+
+class Probe(threading.Thread):
+    """Look for the panel and its audio sink without delaying the audio loop."""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.ready,self.signal=os.pipe2(os.O_CLOEXEC|os.O_NONBLOCK)
+        self.again=threading.Event()
+        self.result=None
+    def run(self):
+        while True:
+            try: found=target() if panel_is_on() else None
+            except (OSError,ValueError,KeyError,subprocess.SubprocessError) as e: found=e
+            self.result=(found,)
+            try: os.write(self.signal,b'x')
+            except BlockingIOError: pass
+            self.again.wait(2)
+            self.again.clear()
+
+def reply(conn, msg):
+    if conn is not None:
+        try:
+            conn.send(msg.encode('ascii','replace'))
+        except OSError:
+            pass
+        conn.close()
+
+def current_blank(request):
+    try:
+        _,inode,mtime=request.split(b':')
+        if not inode.isdigit() or not mtime.isdigit(): return False
+        with (state/'dp-screen-sent.json').open() as f:
+            power=json.load(f)
+            st=os.fstat(f.fileno())
+        if (st.st_ino,st.st_mtime_ns)!=(int(inode),int(mtime)) or power.get('screen')!='off':
+            return False
+        level=state/'dp-sent.json'
+        return not level.exists() or level.stat().st_mtime_ns < st.st_mtime_ns
+    except (OSError,TypeError,AttributeError,ValueError):
+        return False
+
+class Carrier:
+    def __init__(self):
+        self.proc=None
+        self.serial=None
+        self.tones=None
+        self.level=0
+        self.warm_at=0
+        self.fd=-1
+        self.tail=-1
+        self.written=0
+        self.pending=None
+        self.level_step=None
+        self.waiting=None
+        self.next=None
+        self.packet=None
+        self.remain=0
+        self.offset=0
+        self.percent=0
+        self.seq=secrets.randbelow(256)
+        self.key=key_bytes()
+        self.reason='waiting for DisplayPort audio'
+    def close(self, reason):
+        if self.proc:
+            self.proc.terminate()
+            try: self.proc.wait(timeout=.65)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+            self.proc.stdin.close()
+            if self.tail>=0: os.close(self.tail)
+        self.proc=None
+        self.serial=None
+        self.fd=-1
+        self.tail=-1
+        self.remain=0
+        self.packet=None
+        self.offset=0
+        reply(self.pending,'error '+reason)
+        self.pending=None
+        self.drop_next('error '+reason)
+        if reason!=self.reason:
+            print(reason,flush=True)
+        self.reason=reason
+    def refresh(self, found):
+        if isinstance(found,Exception):
+            self.close(str(found))
+            return
+        if found is None:
+            self.close('iMac DP display or graphical seat inactive')
+            return
+        serial,pos,level,_=found
+        if self.proc and (self.serial!=serial or self.proc.poll() is not None):
+            self.close('iMac audio connection changed')
+        if not self.proc:
+            args=['pw-cat','--playback','--raw','--target',str(serial),'--latency','5ms',
+                  '--properties','{ node.dont-reconnect = true node.dont-fallback = true node.dont-move = true media.name = "iMac DP brightness carrier" }',
+                  '--rate','48000','--format','s16','--channels','2','--channel-map',pos,'-']
+            self.proc=subprocess.Popen(args,stdin=subprocess.PIPE,bufsize=0)
+            self.fd=self.proc.stdin.fileno()
+            os.set_blocking(self.fd,False)
+            # Two pages keep pw-cat fed. A new command discards what is still queued.
+            fcntl.fcntl(self.fd,fcntl.F_SETPIPE_SZ,8192)
+            self.tail=os.open('/proc/self/fd/%d' % self.fd,os.O_RDONLY|os.O_NONBLOCK)
+            self.serial=serial
+            self.warm_at=time.monotonic()+8
+            self.reason='connected'
+            print('iMac DP brightness carrier connected',flush=True)
+        if level!=self.level or self.tones is None:
+            self.level=level
+            self.tones=fast_wire.make_tones(level)
+    def drop_next(self, msg):
+        reply(self.waiting,msg)
+        self.waiting=None
+        self.next=None
+    def step(self, conn, delta):
+        # Continue from the newest target, including one that is not on the wire yet.
+        if self.next is not None:
+            percent=self.next[0]
+        elif self.pending is not None and self.percent<=100:
+            percent=self.percent
+        else:
+            percent=last_percent()
+        if percent is None:
+            raise ValueError('Set a level first: imac-display brightness 1..15')
+        level=max(0,min(15,round(percent*15/100)+delta))
+        chosen=(max(1,round(level*100/15)),level)
+        if self.pending is None:
+            self.begin(conn,*chosen)
+            return
+        # Key repeat is faster than a frame. Let the current one finish, so a
+        # held key moves the panel steadily instead of restarting the packet.
+        self.drop_next('superseded')
+        self.waiting,self.next=conn,chosen
+    def begin(self, conn, percent, level=None):
+        self.pending=conn
+        self.percent=percent
+        self.level_step=level
+        self.seq=(self.seq+1)%256
+        self.packet=fast_wire.frame(percent,self.seq,self.key,self.tones)+bytes(192)
+        self.offset=0
+        self.remain=max(3,int((self.warm_at-time.monotonic())/.065)+4)
+        self.discard()
+    def discard(self):
+        """Drop queued silence or repeats, never the end of a first copy."""
+        try:
+            queued=struct.unpack('i',fcntl.ioctl(self.tail,termios.FIONREAD,bytes(4)))[0]
+            if 0<queued<=self.written:
+                os.read(self.tail,queued-queued%4)
+        except OSError:
+            pass
+    def request(self, conn):
+        try:
+            conn.settimeout(.03)
+            data=conn.recv(96)
+            if data.startswith(b'wake:'):
+                # Validate an automatic wake against the precise completed OFF
+                # command. New manual input, including a request still playing,
+                # owns the panel and must never be superseded by stale activity.
+                if self.pending is not None or not current_blank(data):
+                    reply(conn,'superseded')
+                    return
+                data=b'102'
+            if data in (b'key:up',b'key:down'):
+                if self.proc is None or self.proc.poll() is not None:
+                    raise ValueError(self.reason)
+                self.step(conn,1 if data==b'key:up' else -1)
+                return
+            if not data.isdigit() or not 1<=int(data)<=102:
+                raise ValueError('unsupported iMac control')
+            if self.proc is None or self.proc.poll() is not None:
+                raise ValueError(self.reason)
+        except (ValueError,OSError) as e:
+            reply(conn,'error '+str(e))
+            return
+        if self.pending is not None:
+            reply(self.pending,'superseded')
+            self.written=1<<30  # an abandoned first copy may be discarded too
+        self.drop_next('superseded')
+        self.begin(conn,int(data))
+    def pump(self):
+        if self.remain:
+            block=memoryview(self.packet)[self.offset:self.offset+1920]
+        else:
+            block=silence
+        try:
+            n=os.write(self.fd,block)
+        except BlockingIOError:
+            return
+        self.written+=n
+        if not self.remain:
+            return
+        self.offset+=n
+        if self.offset<len(self.packet):
+            return
+        self.remain-=1
+        self.offset=0
+        if self.pending is not None:
+            if self.percent<=100:
+                atomic(state/'dp-sent.json',{'percent':self.percent,'transport':'displayport-audio'})
+            else:
+                atomic(state/'dp-screen-sent.json',{'screen':'off' if self.percent==101 else 'on','transport':'displayport-audio'})
+            msg='sent '+str(self.percent)
+            if self.level_step is not None:
+                msg+=' '+str(self.level_step)+(' more' if self.next else '')
+            reply(self.pending,msg)
+            self.pending=None
+            self.written=0
+            if self.next is not None:
+                conn,chosen=self.waiting,self.next
+                self.waiting=self.next=None
+                self.begin(conn,*chosen)
+
+def run():
+    runtime.mkdir(mode=0o700,parents=True,exist_ok=True)
+    state.mkdir(mode=0o700,parents=True,exist_ok=True)
+    lock=(runtime/'daemon.lock').open('a')
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    sockpath=runtime/'control.sock'
+    sockpath.unlink(missing_ok=True)
+    srv=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+    srv.bind(str(sockpath))
+    srv.listen(32)
+    c=Carrier()
+    probe=Probe()
+    probe.start()
+    try:
+        while True:
+            writers=[c.fd] if c.fd>=0 else []
+            readable,writable,_=select.select([srv,probe.ready],writers,[])
+            if probe.ready in readable:
+                os.read(probe.ready,64)
+                try: c.refresh(probe.result[0])
+                except (OSError,ValueError,subprocess.SubprocessError) as e:
+                    c.close(str(e))
+                # close() may have invalidated the descriptor select() reported.
+                writable=[]
+            if srv in readable:
+                conn,_=srv.accept()
+                c.request(conn)
+            if writable:
+                try: c.pump()
+                except (OSError,ValueError) as e:
+                    c.close(str(e))
+                    probe.again.set()
+    finally:
+        c.close('stopping')
+        srv.close()
+        sockpath.unlink(missing_ok=True)
+
+if __name__=='__main__':
+    signal.signal(signal.SIGTERM,lambda *a: sys.exit(0))
+    run()

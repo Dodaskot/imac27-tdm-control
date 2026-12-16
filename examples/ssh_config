@@ -1,0 +1,9 @@
+# Copy to ~/.config/imac27/ssh_config. The host alias must stay "imac27".
+Host imac27
+    HostName IMAC_ADDRESS
+    User MAC_USER
+    IdentityFile ~/.ssh/id_ed25519_imac27
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+    ConnectTimeout 5
+    ClearAllForwardings yes

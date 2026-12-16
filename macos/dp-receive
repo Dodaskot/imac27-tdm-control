@@ -1,0 +1,346 @@
+#!/usr/bin/python
+"""Decode controls only on this iMac's digital input. Audio samples are processed in RAM."""
+from __future__ import print_function, division
+import argparse
+from collections import deque
+import ctypes as C
+import ctypes.util
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+import threading
+
+from fast_wire import FastDecoder, RecentPackets
+from dp_wire import decode, key_bytes, RATE, WINDOW, FIRST_BIN, FRAME_LEN
+
+INPUT_UID = 'AppleHDAEngineInput:1B,0,1,1:2'
+u32=C.c_uint32
+class Addr(C.Structure):
+    _fields_=[('selector',u32),('scope',u32),('element',u32)]
+class ASBD(C.Structure):
+    _fields_=[('rate',C.c_double),('format',u32),('flags',u32),('bytes_packet',u32),('frames_packet',u32),
+              ('bytes_frame',u32),('channels',u32),('bits',u32),('reserved',u32)]
+class Buffer(C.Structure):
+    _fields_=[('channels',u32),('size',u32),('data',C.c_void_p)]
+class ABL(C.Structure):
+    _fields_=[('count',u32),('first',Buffer)]
+def four(s):
+    v=0
+    for x in s: v=(v<<8)+ord(x)
+    return v
+
+def fourstr(n):
+    return ''.join(chr((n>>i)&255) for i in (24,16,8,0))
+ca=C.CDLL(ctypes.util.find_library('CoreAudio'))
+cf=C.CDLL(ctypes.util.find_library('CoreFoundation'))
+cf.CFStringGetCString.argtypes=[C.c_void_p,C.c_char_p,C.c_long,u32]
+cf.CFStringGetCString.restype=C.c_bool
+cf.CFRelease.argtypes=[C.c_void_p]
+cf.CFRunLoopRunInMode.argtypes=[C.c_void_p,C.c_double,C.c_bool]
+cf.CFRunLoopRunInMode.restype=C.c_int32
+default_mode=C.c_void_p.in_dll(cf,'kCFRunLoopDefaultMode')
+# An explicit CoreFoundation source lets decoded packets wake the main run loop.
+# CoreAudio still delivers its own source-change notifications continuously.
+perform_proc=C.CFUNCTYPE(None,C.c_void_p)
+class SourceContext(C.Structure):
+    _fields_=[('version',C.c_long)]+[(key,C.c_void_p) for key in
+              ('info','retain','release','description','equal','hash','schedule','cancel')]+[('perform',perform_proc)]
+cf.CFRunLoopGetCurrent.restype=C.c_void_p
+cf.CFRunLoopSourceCreate.argtypes=[C.c_void_p,C.c_long,C.POINTER(SourceContext)]
+cf.CFRunLoopSourceCreate.restype=C.c_void_p
+cf.CFRunLoopAddSource.argtypes=[C.c_void_p,C.c_void_p,C.c_void_p]
+cf.CFRunLoopRemoveSource.argtypes=[C.c_void_p,C.c_void_p,C.c_void_p]
+cf.CFRunLoopSourceSignal.argtypes=[C.c_void_p]
+cf.CFRunLoopWakeUp.argtypes=[C.c_void_p]
+
+class RunLoopWake(object):
+    def __init__(self):
+        self.loop=cf.CFRunLoopGetCurrent()
+        self.context=SourceContext()
+        self.context.perform=perform_proc(lambda unused: None)
+        self.source=cf.CFRunLoopSourceCreate(None,0,C.byref(self.context))
+        if not self.source:
+            raise RuntimeError('cannot create control run-loop source')
+        cf.CFRunLoopAddSource(self.loop,self.source,default_mode)
+    def notify(self):
+        cf.CFRunLoopSourceSignal(self.source)
+        cf.CFRunLoopWakeUp(self.loop)
+    def wait(self,seconds):
+        cf.CFRunLoopRunInMode(default_mode,seconds,True)
+    def close(self):
+        cf.CFRunLoopRemoveSource(self.loop,self.source,default_mode)
+        cf.CFRelease(self.source)
+
+ca.AudioObjectGetPropertyData.argtypes=[u32,C.POINTER(Addr),u32,C.c_void_p,C.POINTER(u32),C.c_void_p]
+ca.AudioObjectGetPropertyDataSize.argtypes=[u32,C.POINTER(Addr),u32,C.c_void_p,C.POINTER(u32)]
+PROC=C.CFUNCTYPE(C.c_int32,u32,C.c_void_p,C.POINTER(ABL),C.c_void_p,C.c_void_p,C.c_void_p,C.c_void_p)
+ca.AudioDeviceCreateIOProcID.argtypes=[u32,PROC,C.c_void_p,C.POINTER(C.c_void_p)]
+for name in ('AudioDeviceStart','AudioDeviceStop','AudioDeviceDestroyIOProcID'):
+    getattr(ca,name).argtypes=[u32,C.c_void_p]
+
+def prop(dev,selector,typ=u32,scope='glob'):
+    a=Addr(four(selector),four(scope),0)
+    val=typ()
+    n=u32(C.sizeof(val))
+    if ca.AudioObjectGetPropertyData(dev,C.byref(a),0,None,C.byref(n),C.byref(val)): return None
+    return val
+
+def devices():
+    a=Addr(four('dev#'),four('glob'),0)
+    n=u32()
+    if ca.AudioObjectGetPropertyDataSize(1,C.byref(a),0,None,C.byref(n)): return []
+    ids=(u32*(n.value//4))()
+    if ca.AudioObjectGetPropertyData(1,C.byref(a),0,None,C.byref(n),ids): return []
+    return list(ids)
+
+def device():
+    for dev in devices():
+        uid=prop(dev,'uid ',C.c_void_p)
+        if uid is None or not uid.value: continue
+        name=C.create_string_buffer(256)
+        ok=cf.CFStringGetCString(uid,name,256,0x08000100)
+        cf.CFRelease(uid)
+        if ok and name.value==INPUT_UID.encode('ascii'): return dev
+    return None
+
+def digital(dev):
+    src=prop(dev,'ssrc',scope='inpt')
+    return bool(src and src.value==four('spdf'))
+
+def valid_format(fmt):
+    return bool(fmt and fmt.format == four('lpcm') and fmt.flags & 1 and
+                fmt.bits == 32 and fmt.rate == RATE)
+
+
+def fresh_digital_input():
+    # CoreAudio can cache an obsolete source inside one process across a wake.
+    return subprocess.call([sys.executable, '-EsB', os.path.abspath(__file__),
+                            '--digital-ready'], close_fds=True) == 0
+
+
+class Decoder(object):
+    def __init__(self,key):
+        self.key=key
+        self.reset()
+    def reset(self):
+        self.carry=np.empty(0,dtype=np.float32)
+        self.last=-1
+        self.run=0
+        self.sent=False
+        self.queue=deque(maxlen=FRAME_LEN)
+        self.empty=0
+    def feed(self,chunk):
+        data=np.concatenate((self.carry,chunk))
+        hop=WINDOW//2
+        n=max(0,1+(len(data)-WINDOW)//hop)
+        self.carry=data[n*hop:].copy()
+        results=[]
+        if not n: return results
+        wins=np.lib.stride_tricks.as_strided(data,shape=(n,WINDOW),strides=(hop*data.itemsize,data.itemsize))
+        # Frequencies are exact rectangular-window DFT bins. Guard neighbouring bins as well.
+        powers=np.abs(np.fft.rfft(wins,axis=1))
+        for row in powers:
+            bank=row[FIRST_BIN:FIRST_BIN+16]
+            i=int(np.argmax(bank))
+            gain=bank[i]
+            second=max(np.max(bank[:i]) if i else 0, np.max(bank[i+1:]) if i<15 else 0)
+            guard=np.max(row[FIRST_BIN-5:FIRST_BIN])
+            token=i if gain>max(0.000008,second*2.7,guard*2.0) else -1
+            if token==self.last:
+                self.run+=1
+            else:
+                self.last=token
+                self.run=1
+                self.sent=False
+            if token==-1:
+                self.empty+=1
+                if self.empty>=130: self.queue.clear()
+            else:
+                self.empty=0
+                if self.run>=3 and not self.sent:
+                    self.sent=True
+                    self.queue.append(token)
+                    result=decode(list(self.queue),self.key)
+                    if result: results.append(result)
+        return results
+
+def main():
+    p=argparse.ArgumentParser(description='Receive signed brightness packets on the iMac digital input.')
+    p.add_argument('--apply',metavar='/absolute/path',help='invoke this executable with an absolute percentage')
+    global np
+    p.add_argument('--digital-ready', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--inspect',action='store_true',help='print identified input and format, without opening the input')
+    p.add_argument('--verbose',action='store_true')
+    a=p.parse_args()
+    if a.apply and (not os.path.isabs(a.apply) or not os.access(a.apply,os.X_OK)):
+        p.error('--apply requires an absolute executable path')
+    if a.digital_ready:
+        # A stuck HAL cannot leave the primary receiver waiting for this probe.
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.alarm(3)
+        dev = device()
+        return 0 if (dev is not None and digital(dev) and
+                     valid_format(prop(dev, 'sfmt', ASBD, 'inpt'))) else 1
+    dev=device()
+    if a.inspect:
+        src=prop(dev,'ssrc',scope='inpt') if dev else None
+        fmt=prop(dev,'sfmt',ASBD,'inpt') if dev else None
+        print('device',dev,'source',fourstr(src.value) if src else None,'format',
+              (fmt.rate,fourstr(fmt.format),fmt.flags,fmt.channels,fmt.bits) if fmt else None)
+        return
+    import numpy as np
+    key=key_bytes()
+    recent=RecentPackets()
+    wake=RunLoopWake()
+    running=None
+    rediscover=0
+    packets=deque(maxlen=8)
+    failed=threading.Event()
+    decoder=Decoder(key)
+    fast=FastDecoder(key)
+    child=None
+    silence_count=[0]
+    # A quiet digital input still supplies audio buffers. If the callbacks stop,
+    # ask a fresh HAL client before replacing this process. Analog input is idle.
+    last_buffer = [None]
+    try:
+        retry_delay = max(3, min(60, int(os.environ.pop('IMAC27_RX_RETRY', '3'))))
+    except ValueError:
+        retry_delay = 3
+    probe_at = time.time() + retry_delay
+    def log(*args):
+        print(*args)
+        sys.stdout.flush()
+    def attach(dev):
+        fmt=prop(dev,'sfmt',ASBD,'inpt')
+        if not valid_format(fmt):
+            if a.verbose: log('unsupported digital format')
+            return None
+        failed.clear()
+        if a.verbose: log('digital carrier detected')
+        @PROC
+        def callback(did,now,src,src_time,dst,dst_time,ctx):
+            # The line jack and digital input share a UID on this Mac. Never consume an
+            # analog block, even if the selector changes before the main loop polls.
+            try:
+                if not digital(did):
+                    if not failed.is_set():
+                        failed.set()
+                        wake.notify()
+                    return 0
+                if not src or not src.contents.count: return 0
+                first=src.contents.first
+                if not first.data or not first.channels or first.size>1048576: return 0
+                # High Sierra NumPy 1.8 leaks per callback through as_array(POINTER).
+                # An explicitly sized ctypes array exposes the same buffer without ownership.
+                samples=(C.c_float*(first.size//4)).from_address(first.data)
+                view=np.frombuffer(samples,dtype=np.float32)
+                chunk=view[::first.channels]
+                if not len(chunk):
+                    return 0
+                last_buffer[0] = time.time()
+                # Exact digital silence is the normal state of the warm control stream.
+                # Bypass both spectral decoders once any trailing packet samples drain.
+                silent=(np.max(np.abs(chunk)) < 0.0000001)
+                if silent:
+                    silence_count[0]+=len(chunk)
+                    if silence_count[0]>1536:
+                        if silence_count[0]-len(chunk)<=1536:
+                            decoder.reset()
+                            fast.clear()
+                        return 0
+                else:
+                    silence_count[0]=0
+                stamp=time.time()
+                decoded=fast.feed(chunk)+decoder.feed(chunk)
+                for packet in decoded:
+                    packets.append((packet[0],packet[1],stamp))
+                if decoded:
+                    wake.notify()
+            except Exception:
+                if not failed.is_set():
+                    failed.set()
+                    wake.notify()
+            return 0
+        pid=C.c_void_p()
+        err=ca.AudioDeviceCreateIOProcID(dev,callback,None,C.byref(pid))
+        if err:
+            if a.verbose: log('cannot open digital input',err)
+            return None
+        if not digital(dev) or ca.AudioDeviceStart(dev,pid):
+            ca.AudioDeviceDestroyIOProcID(dev,pid)
+            return None
+        if a.verbose: log('digital input active',dev,fmt.rate)
+        return (dev,pid,callback)
+    try:
+        while True:
+            if not running and time.time() >= rediscover:
+                dev=device()
+                rediscover=time.time()+2
+            active=dev is not None and digital(dev)
+            if running and (not active or failed.is_set()):
+                ca.AudioDeviceStop(running[0],running[1])
+                ca.AudioDeviceDestroyIOProcID(running[0],running[1])
+                running=None
+                packets.clear()
+                recent.clear()
+                decoder.reset()
+                fast.clear()
+                dev=None
+                rediscover=0
+                if a.verbose: log('digital input closed')
+            elif not running and active:
+                running=attach(dev)
+            if running and packets:
+                pending=None
+                while packets:
+                    packet=packets.popleft()
+                    if recent.accept(packet):
+                        pending=packet
+                if pending is None or not digital(dev): continue
+                pct,nonce,stamp=pending
+                if a.apply:
+                    # Only the validated absolute value crosses the helper boundary.
+                    try:
+                        if child is None or child.poll() is not None:
+                            child=subprocess.Popen([a.apply,'--stream'],stdin=subprocess.PIPE,bufsize=0)
+                        line=('%d %.6f\n' % (pct,stamp)).encode('ascii')
+                        child.stdin.write(line)
+                        if a.verbose: log('submitted',pct,stamp)
+                    except (OSError,IOError) as e:
+                        # A repeated frame can restart a failed dispatch worker.
+                        recent.forget(pct,nonce)
+                        log('apply error',str(e))
+                else: log('received',pct,'%.6f' % stamp)
+            now = time.time()
+            if now >= probe_at:
+                last = last_buffer[0]
+                if last is not None and now - last < 3:
+                    retry_delay = 3
+                    probe_at = now + 3
+                elif fresh_digital_input() and last_buffer[0] == last:
+                    # The source is available but this process has no live IOProc.
+                    # A new interpreter also clears stale process-wide HAL state.
+                    print('Reopening stalled digital input', file=sys.stderr)
+                    break
+                else:
+                    probe_at = now + (3 if running else 8)
+            wake.wait(.25 if running else .12)
+    finally:
+        if child is not None and child.stdin and not child.stdin.closed:
+            child.stdin.close()
+        if running:
+            ca.AudioDeviceStop(running[0],running[1])
+            ca.AudioDeviceDestroyIOProcID(running[0],running[1])
+        wake.close()
+    environment = os.environ.copy()
+    environment['IMAC27_RX_RETRY'] = str(min(60, 2 * retry_delay))
+    args = [sys.executable, '-EsB', os.path.abspath(__file__)] + sys.argv[1:]
+    os.execve(sys.executable, args, environment)
+
+
+if __name__=='__main__':
+    sys.exit(main())

@@ -1,0 +1,23 @@
+#!/usr/bin/python3 -S
+"""Blank the iMac backlight over DisplayPort, or restore its last visible level."""
+import json
+import os
+from pathlib import Path
+import sys
+
+from panel import current_digest
+
+if sys.argv[1:] not in (['off'], ['on']):
+    sys.exit('Usage: imac-screen off | on')
+here = Path(__file__).resolve().parent
+state = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'imac27-control'
+if sys.argv[1] == 'off':
+    try:
+        gate = json.loads((state / 'screen-qualified.json').read_text())
+    except (OSError, ValueError):
+        gate = {}
+    digest = current_digest()
+    if not (digest and gate.get('version') == 2 and gate.get('qualified') is True and
+            gate.get('edid_sha256') == digest):
+        sys.exit('Run ' + str(here / 'enable-screen') + ' once for this iMac first')
+os.execv(str(here / 'dp-send'), ['dp-send', sys.argv[1]])

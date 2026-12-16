@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Qualify the offline off/on command round trip with independent telemetry."""
+from pathlib import Path
+import json, os, select, shlex, subprocess, sys, tempfile, time
+from verify_link import observe
+
+HERE=Path(__file__).resolve().parent
+STATE=Path(os.getenv('XDG_STATE_HOME') or Path.home()/'.local/state')/'imac27-control'
+MAC_GUARD="from __future__ import print_function\nimport json, os, signal, sys, subprocess, time\nsignal.signal(signal.SIGHUP, signal.SIG_IGN)\nhelper='/Library/PrivilegedHelperTools/imac27-control/tdm-backlight'\nrecord=os.path.expanduser('~/imac27-control/last-applied.json')\ndef call(op):\n    return json.loads(subprocess.check_output(['/usr/bin/sudo','-n',helper,op]))\ndef latest():\n    with open(record) as f: return json.load(f)\ndef out(name,value):\n    try:\n        print(json.dumps([name,value]))\n        sys.stdout.flush()\n    except IOError:\n        pass\ninitial=call('get')\nif initial['MVBO']=='0000' or initial['MVHR']!='01' or initial['MVDS']!='2a':\n    raise RuntimeError('Expected a lit iMac in Target Display Mode')\nbase=latest()['received_epoch']\nout('ready',initial)\noff=None\nend=time.time()+9\nwhile time.time()<end:\n    rec=latest()\n    if rec['received_epoch']==base:\n        time.sleep(.035)\n        continue\n    if off is None:\n        if rec.get('command')!='off' or rec['readback']['before']!=initial:\n            raise RuntimeError('New external brightness target before test blank')\n        off=rec\n        end=time.time()+6\n        out('off',rec)\n    elif rec['received_epoch']!=off['received_epoch']:\n        if rec.get('command')=='on' and rec['readback']['after']==initial:\n            out('on',rec)\n            sys.exit(0)\n        raise RuntimeError('Newer panel operation took priority')\n    time.sleep(.035)\n# Local recovery works if test client or its network observer disconnected.\nif off and latest()['received_epoch']==off['received_epoch'] and call('get')['MVBO']=='0000':\n    call('wake')\nraise RuntimeError('DisplayPort power test timed out')"
+def run():
+    observer=subprocess.Popen(['ssh','-F',str(Path.home()/'.config/imac27/ssh_config'),'-o','ConnectTimeout=4',
+                               'imac27','/usr/bin/python -u -c '+shlex.quote(MAC_GUARD)],
+                              stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,text=True)
+    def read(label):
+        if not select.select([observer.stdout],[],[],12)[0]:
+            raise RuntimeError('No panel readback for '+label)
+        row=observer.stdout.readline()
+        if not row:
+            raise RuntimeError('Panel readback stopped at '+label)
+        event, value=json.loads(row)
+        if event!=label:
+            raise RuntimeError('Panel operation changed during test')
+        return value
+    sent=STATE/'dp-sent.json'
+    control=HERE/'imac-screen'
+    before=read('ready')
+    ticket=sent.stat().st_mtime_ns
+    try:
+        t=time.monotonic_ns()
+        subprocess.run([str(control),'off'],check=True,timeout=4)
+        off=read('off')
+        ms_off=(time.monotonic_ns()-t)/1e6
+        assert off['readback']['after']['MVBO']=='0000' and off['readback']['after']['MVDS']=='2a'
+        # Leave a short window for observing a genuinely dark panel.
+        time.sleep(.8)
+        if sent.stat().st_mtime_ns!=ticket:
+            raise RuntimeError('A newer brightness target took priority')
+        t=time.monotonic_ns()
+        subprocess.run([str(control),'on'],check=True,timeout=4)
+        on=read('on')
+        ms_on=(time.monotonic_ns()-t)/1e6
+        assert on['readback']['after']==before
+        return dict(before=before,off=off,on=on,off_receipt_ms=round(ms_off),on_receipt_ms=round(ms_on))
+    finally:
+        # Give the independent Mac guard time to restore its own operation on failure.
+        observer.wait(timeout=12)
+if __name__=='__main__':
+    if not (STATE/'screen-qualified.json').exists():
+        sys.exit('Run '+str(HERE/'enable-screen')+' first')
+    result, link=observe(run)
+    proof=dict(result=result,link=link)
+    with tempfile.NamedTemporaryFile('w',dir=STATE,delete=False) as out:
+        json.dump(proof,out,sort_keys=True,indent=2)
+        out.write(chr(10))
+    os.replace(out.name,STATE/'screen-dp-verified.json')
+    print(json.dumps(proof,sort_keys=True))

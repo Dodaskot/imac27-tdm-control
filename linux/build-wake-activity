@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+tmp=$(mktemp -d .build.XXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+TMPDIR=$(pwd)/$tmp
+export TMPDIR
+protocol=$(pkg-config --variable=pkgdatadir wayland-protocols)/staging/ext-idle-notify/ext-idle-notify-v1.xml
+wayland-scanner client-header "$protocol" "$tmp/idle-client.h"
+wayland-scanner private-code "$protocol" "$tmp/idle.c"
+cc -std=c11 -O2 -Wall -Wextra -Werror -I"$tmp" wake-activity.c "$tmp/idle.c" -o "$tmp/wake-activity" $(pkg-config --cflags --libs wayland-client libsystemd)
+chmod 700 "$tmp/wake-activity"
+mv -f "$tmp/wake-activity" wake-activity

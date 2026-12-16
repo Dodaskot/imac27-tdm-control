@@ -1,0 +1,15 @@
+{
+  "enabled": false,
+  "monitors": [
+    {
+      "name": "My DDC/CI monitor",
+      "manufacturer": "ABC",
+      "product": 12345,
+      "serial": "SERIAL_FROM_EDID",
+      "enabled": true,
+      "mccs": "2.1",
+      "maximum": 100,
+      "original": 80
+    }
+  ]
+}

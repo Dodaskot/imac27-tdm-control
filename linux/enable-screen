@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Check once that the iMac backlight can be blanked without dropping the DP link."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+from panel import current_digest
+from verify_link import observe
+
+ROOT = Path(__file__).resolve().parent
+
+STATE = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'imac27-control'
+READY = STATE / 'screen-qualified.json'
+HELPER = '/Library/PrivilegedHelperTools/imac27-control/tdm-backlight'
+SSH = ['/usr/bin/ssh', '-F', str(Path.home() / '.config/imac27/ssh_config'),
+       '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
+
+
+def capabilities():
+    proc = subprocess.run(SSH + ['imac27', 'sudo -n ' + HELPER + ' capabilities'],
+                          text=True, capture_output=True, timeout=18)
+    if proc.returncode == 255:
+        raise RuntimeError('No SSH connection to the iMac for the initial check. ' + proc.stderr.strip())
+    if proc.returncode:
+        return {}
+    value = json.loads(proc.stdout)
+    if not isinstance(value, dict):
+        raise ValueError('Invalid reply from the iMac helper.')
+    return value
+
+
+def ready():
+    try:
+        marker = json.loads(READY.read_text())
+    except (FileNotFoundError, ValueError):
+        return False
+    digest = current_digest()
+    return isinstance(marker,dict) and digest is not None and marker.get('edid_sha256') == digest and marker.get('version') == 2 and marker.get('qualified') is True
+
+
+def qualify_native():
+    result = subprocess.run(SSH + ['imac27', 'sudo -n ' + HELPER + ' qualify-blank'],
+                            text=True, capture_output=True, timeout=45)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or 'The blanking check failed.')
+    test = json.loads(result.stdout)
+    before, after, restored = (test[k] for k in ('before', 'after', 'restored'))
+    if (before['MVHR'],before['MVDS']) != ('01','2a') or (after['MVHR'],after['MVDS']) != ('01','2a'):
+        raise RuntimeError('Target Display Mode changed during the test.')
+    if not 0x0fff <= int(before['MVBO'],16) <= 0xffff or after['MVBO'] != '0000' or restored != before:
+        raise RuntimeError('The backlight register did not complete a full blank/restore cycle.')
+    return test
+
+
+def save(proof):
+    with tempfile.NamedTemporaryFile('w',dir=STATE,delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(proof,f,indent=2,sort_keys=True)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp,READY)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument('--check-only', action='store_true',help='show the state without blanking the screen')
+    options.add_argument('--verify', action='store_true',help='repeat the short blank and link check')
+    args = parser.parse_args()
+    if ready() and not args.verify:
+        print('This iMac is already qualified. Screen control is ready.')
+        return 0
+    if args.check_only:
+        version = capabilities().get('version')
+        print('The helper is installed; the link check is still needed.' if version == 2 else
+              'The helper is missing; run deploy-macos.sh.')
+        return 1
+    STATE.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with (STATE/'screen-qualification.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as e:
+            raise RuntimeError('A screen check is already running.') from e
+        if ready() and not args.verify:
+            return 0
+        # Do not retain stale readiness if a deliberate requalification fails.
+        READY.unlink(missing_ok=True)
+        if capabilities().get('version') != 2:
+            raise RuntimeError('The iMac helper is missing; run deploy-macos.sh first.')
+        print('The iMac backlight will go dark briefly and come back. Checking the link...',flush=True)
+        native, link = observe(qualify_native)
+        if capabilities().get('qualified_blank') is not True:
+            raise RuntimeError('The iMac did not confirm the result.')
+        digest = current_digest()
+        if digest is None:
+            raise RuntimeError('The iMac panel is no longer uniquely identified.')
+        save(dict(version=2, qualified=True, edid_sha256=digest, qualified_epoch=time.time(),
+                  native=native, link=link))
+        print('Checking blank and restore commands over the DP cable...',flush=True)
+        try:
+            verify = subprocess.run([str(ROOT/'verify-dp')],check=False,text=True,
+                                    stdout=subprocess.PIPE,timeout=35)
+            if verify.returncode:
+                raise RuntimeError('Blank/restore over the cable was not confirmed.')
+        except BaseException:
+            READY.unlink(missing_ok=True)
+            raise
+        print('MVBO {before[MVBO]} → {after[MVBO]} → {restored[MVBO]}.'.format(**native),
+              'The link stayed on at %.2f Hz with no hotplug events.' % link['rate_hz'])
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, KeyError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit('enable-screen: ' + str(error))

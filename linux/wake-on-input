@@ -1,0 +1,106 @@
+#!/usr/bin/python3 -S
+"""Restore the iMac panel after the next local Wayland seat activity."""
+import ctypes
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess
+import time
+
+HERE = Path(__file__).resolve().parent
+STATE = Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')/'imac27-control'
+RUNTIME = Path('/run/user')/str(os.getuid())
+POWER = STATE/'dp-screen-sent.json'
+LEVEL = STATE/'dp-sent.json'
+
+def blank_ticket():
+    try:
+        with POWER.open() as stream:
+            power = json.load(stream)
+            source = os.fstat(stream.fileno())
+        if power.get('screen') != 'off' or power.get('transport') != 'displayport-audio':
+            return None
+        if LEVEL.exists() and LEVEL.stat().st_mtime_ns >= source.st_mtime_ns:
+            return None
+        return (source.st_ino, source.st_mtime_ns)
+    except (OSError, ValueError, AttributeError):
+        return None
+
+def wayland_sockets():
+    # Some desktop sessions keep their socket in a private runtime subdirectory.
+    for pattern in ('wayland-*', '*/wayland-*'):
+        for path in RUNTIME.glob(pattern):
+            if path.is_socket():
+                yield path
+
+def wait_activity(ticket, watchfd):
+    for path in wayland_sockets():
+        with subprocess.Popen([str(HERE/'wake-activity'),str(path),str(ticket[1]//1000)],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+            try:
+                while True:
+                    fds, _, _ = select.select([watchfd,child.stdout], [], [])
+                    if watchfd in fds:
+                        os.read(watchfd,65536)
+                        if blank_ticket() != ticket:
+                            return False
+                    if child.stdout in fds:
+                        # The helper only reports readiness and exits zero after actual input.
+                        if not child.stdout.readline():
+                            code = child.wait()
+                            if code == 0:
+                                return True
+                            break
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+    return False
+
+def wake(ticket):
+    msg = ('wake:%d:%d' % ticket).encode('ascii')
+    with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as client:
+        client.settimeout(2.5)
+        client.connect(str(RUNTIME/'imac27-fast/control.sock'))
+        client.sendall(msg)
+        reply = client.recv(128)
+    return reply
+
+def run():
+    libc = ctypes.CDLL(None, use_errno=True)
+    watchfd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    if watchfd < 0:
+        raise OSError(ctypes.get_errno(), 'inotify_init1')
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Watch the directory; the transmitter replaces each receipt atomically.
+    if libc.inotify_add_watch(watchfd, os.fsencode(STATE), 0x80|0x100|0x200) < 0:
+        raise OSError(ctypes.get_errno(), 'inotify_add_watch')
+    while True:
+        ticket = blank_ticket()
+        if ticket is None:
+            select.select([watchfd], [], [])
+            os.read(watchfd,65536)
+            continue
+        # The panel-off shortcut is release-triggered. Give the trailing modifier
+        # releases of the same chord a short settling interval.
+        settle = 0.45 - (time.time_ns() - ticket[1])/1e9
+        if settle > 0:
+            time.sleep(min(settle,.45))
+            if blank_ticket() != ticket:
+                continue
+        if wait_activity(ticket,watchfd) and blank_ticket() == ticket:
+            try:
+                reply = wake(ticket)
+                if reply == b'sent 102':
+                    print('iMac backlight wake sent after seat input',flush=True)
+            except (OSError,TimeoutError):
+                pass
+        if blank_ticket() == ticket:
+            # If the seat or carrier is temporarily unavailable, reattach for
+            # the next input. Wait on state changes to cancel immediately.
+            if select.select([watchfd],[],[],1.)[0]:
+                os.read(watchfd,65536)
+
+if __name__ == '__main__':
+    run()

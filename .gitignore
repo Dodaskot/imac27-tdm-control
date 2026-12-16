@@ -1,0 +1,9 @@
+# Never publish the pairing key, local settings or the third-party smc binary.
+pair.key
+ssh_config.local
+smc
+*.log
+*.jsonl
+__pycache__/
+*.pyc
+target/
